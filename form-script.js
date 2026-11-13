@@ -6,7 +6,7 @@ const AGENCY_EMAIL = "ndezstudiios@gmail.com";
 
 const WEB3FORMS_ACCESS_KEY = "e4f8b5d4-11b4-4449-ab57-e4a700855a49";
 
-const DRAFT_KEY = "ndez-draft-v1";
+const DRAFT_KEY = "ndez-draft-v2";
 
 /* ======================================================================= */
 /*  DATA LAYER                                                             */
@@ -279,14 +279,38 @@ const storage = {
 };
 
 /* ======================================================================= */
+/*  SCREEN MODEL  (one question / one small group of fields per screen)    */
+/* ======================================================================= */
+
+// Contact details are paired up so the first stretch doesn't feel like nine
+// separate screens. Everything else is strictly one question per screen.
+const CLIENT_SCREENS = [
+  { title: "First, who are we talking to?",        sub: "Your name and your business.",                          ids: ["full_name", "business_name"] },
+  { title: "How can we reach you?",                sub: "We'll use this to follow up on your brief.",             ids: ["email", "phone"] },
+  { title: "Where can we find you online?",        sub: "Optional — it helps us see your current presence.",      ids: ["website", "social"] },
+  { title: "Where are you based?",                 sub: "And what space do you work in?",                         ids: ["location", "industry"] },
+  { title: "In a sentence or two, what do you do?", sub: "Just the short version. We'll dig in later.",           ids: ["description"] },
+];
+
+const CLIENT_ATTRS = {
+  full_name:     { autocomplete: "name" },
+  business_name: { autocomplete: "organization" },
+  email:         { type: "email", autocomplete: "email", inputmode: "email" },
+  phone:         { type: "tel", autocomplete: "tel", inputmode: "tel" },
+  website:       { inputmode: "url", autocomplete: "url" },
+  social:        {},
+  location:      {},
+  industry:      {},
+};
+
+/* ======================================================================= */
 /*  APP STATE                                                              */
 /* ======================================================================= */
 
 const state = {
-  phase: "boot",
+  phase: "boot",          // boot | resume | wizard | confirm
   projectId: "",
   stepIndex: 0,
-  maxReached: 0,
   clientInfo: {},
   selectedServices: [],
   answers: {},
@@ -296,9 +320,14 @@ const state = {
   mailtoLink: "",
   submitState: "idle",
   submitError: "",
+  // transient UI flags
+  animDir: "fade",        // fade | forward | back | null
+  focusPending: false,
+  shake: false,
 };
 
 let saveTimer = null;
+let autoTimer = null;
 
 /* ======================================================================= */
 /*  DERIVED                                                                */
@@ -313,7 +342,8 @@ function getSelectedGroups() {
   return GROUP_ORDER.filter((g) => set.has(g));
 }
 
-function getSteps() {
+// Sections feed the brief email and the review page.
+function getSections() {
   const selectedGroups = getSelectedGroups();
   const visibleByGroup = buildVisibleQuestions(selectedGroups);
   const s = [
@@ -321,150 +351,197 @@ function getSteps() {
     { key: "services", title: "Your Project", kind: "services" },
   ];
   selectedGroups.forEach((g) => {
-    s.push({
-      key: "q_" + g,
-      title: GROUP_TITLES[g],
-      subtitle: GROUP_SUBS[g],
-      kind: "questions",
-      questions: visibleByGroup[g],
+    s.push({ key: "q_" + g, title: GROUP_TITLES[g], subtitle: GROUP_SUBS[g], kind: "questions", questions: visibleByGroup[g] });
+  });
+  s.push({ key: "details", title: "Project Details", subtitle: "The shared details of the project.", kind: "questions", questions: DETAILS_QUESTIONS });
+  s.push({ key: "budget", title: "Budget & Timeline", subtitle: "A ballpark is all we need.", kind: "questions", questions: BUDGET_QUESTIONS });
+  return s;
+}
+
+// Screens are what the person actually steps through. Conditional questions
+// (showIf) appear and disappear here as answers change.
+function getScreens() {
+  const screens = [{ key: "welcome", kind: "welcome", section: "welcome" }];
+
+  CLIENT_SCREENS.forEach((cs, i) => {
+    screens.push({
+      key: "client_" + i, kind: "client", section: "client", sectionTitle: "About you",
+      title: cs.title, sub: cs.sub,
+      fields: cs.ids.map((id) => CLIENT_FIELDS.find((f) => f.id === id)),
     });
   });
-  s.push({ key: "details", title: "Project Details", subtitle: "Wrapping up the shared details of the project.", kind: "questions", questions: DETAILS_QUESTIONS });
-  s.push({ key: "budget", title: "Budget & Timeline", subtitle: "A ballpark is all we need.", kind: "questions", questions: BUDGET_QUESTIONS });
-  s.push({ key: "review", title: "Review", kind: "review" });
-  return s;
+
+  screens.push({ key: "services", kind: "services", section: "services", sectionTitle: "Your project" });
+
+  getSections().filter((s) => s.kind === "questions").forEach((sec) => {
+    sec.questions.forEach((q) => {
+      if (!isVisible(q, state.answers)) return;
+      screens.push({ key: "q_" + q.id, kind: "question", section: sec.key, sectionTitle: sec.title, q });
+    });
+  });
+
+  screens.push({ key: "review", kind: "review", section: "review", sectionTitle: "Review" });
+  return screens;
+}
+
+function currentScreen() {
+  const screens = getScreens();
+  state.stepIndex = Math.max(0, Math.min(state.stepIndex, screens.length - 1));
+  return screens[state.stepIndex];
+}
+
+function hasProgress() {
+  return state.stepIndex > 0 || state.selectedServices.length > 0 ||
+    Object.values(state.clientInfo).some((v) => !isEmpty(v)) ||
+    Object.values(state.answers).some((v) => !isEmpty(v));
+}
+
+/* ======================================================================= */
+/*  VALIDATION                                                             */
+/* ======================================================================= */
+
+function validateScreen(sc) {
+  const errs = {};
+  if (sc.kind === "client") {
+    sc.fields.forEach((f) => {
+      const v = String(state.clientInfo[f.id] || "").trim();
+      if (f.required && !v) errs[f.id] = "This field is required.";
+      else if (f.id === "email" && v && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v)) errs[f.id] = "Enter a valid email address.";
+    });
+  } else if (sc.kind === "services") {
+    if (state.selectedServices.length === 0) errs._services = "Select at least one service to continue.";
+  } else if (sc.kind === "question") {
+    const q = sc.q;
+    const v = state.answers[q.id];
+    if (q.required && isEmpty(v)) {
+      errs[q.id] = q.type === "multi_choice" ? "Pick at least one to continue."
+        : q.type === "single_choice" ? "Choose an option to continue."
+        : "This one's required.";
+    } else if (q.type === "number" && !isEmpty(v) && !(Number(v) > 0)) {
+      errs[q.id] = "Enter a number greater than 0.";
+    }
+  }
+  return errs;
+}
+
+function isScreenEmpty(sc) {
+  if (sc.kind === "client") return sc.fields.every((f) => isEmpty(state.clientInfo[f.id]));
+  if (sc.kind === "question") return isEmpty(state.answers[sc.q.id]);
+  return false;
+}
+
+function isScreenOptional(sc) {
+  if (sc.kind === "client") return sc.fields.every((f) => !f.required);
+  if (sc.kind === "question") return !sc.q.required;
+  return false;
 }
 
 /* ======================================================================= */
 /*  ACTIONS                                                                */
 /* ======================================================================= */
 
-function validateStep() {
-  const steps = getSteps();
-  const current = steps[Math.min(state.stepIndex, steps.length - 1)];
-  const errs = {};
-
-  if (current.kind === "client") {
-    CLIENT_FIELDS.forEach((f) => {
-      if (f.required && isEmpty(state.clientInfo[f.id])) errs[f.id] = "This field is required.";
-    });
-  } else if (current.kind === "services") {
-    if (state.selectedServices.length === 0) errs._services = "Select at least one service to continue.";
-  } else if (current.kind === "questions") {
-    current.questions.forEach((q) => {
-      if (q.required && isVisible(q, state.answers) && isEmpty(state.answers[q.id])) {
-        errs[q.id] = "This field is required.";
-      }
-    });
-  }
-
-  state.errors = errs;
-  return Object.keys(errs).length === 0;
+function navigate(index, dir) {
+  clearTimeout(autoTimer);
+  state.stepIndex = index;
+  state.errors = {};
+  state.animDir = dir;
+  state.focusPending = true;
+  scheduleSave();
+  render();
+  window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
 function goNext() {
-  if (!validateStep()) { render(); return; }
-  const steps = getSteps();
-  const next = Math.min(state.stepIndex + 1, steps.length - 1);
-  state.stepIndex = next;
-  state.maxReached = Math.max(state.maxReached, next);
-  state.errors = {};
-  scheduleSave();
-  render();
-  window.scrollTo({ top: 0, behavior: "smooth" });
+  const sc = currentScreen();
+  const errs = validateScreen(sc);
+  if (Object.keys(errs).length) {
+    state.errors = errs;
+    state.shake = true;
+    state.focusPending = true;
+    render();
+    return;
+  }
+  const screens = getScreens();
+  navigate(Math.min(state.stepIndex + 1, screens.length - 1), "forward");
 }
 
 function goBack() {
-  state.errors = {};
-  state.stepIndex = Math.max(0, state.stepIndex - 1);
-  scheduleSave();
-  render();
-  window.scrollTo({ top: 0, behavior: "smooth" });
+  if (state.stepIndex === 0) return;
+  navigate(state.stepIndex - 1, "back");
 }
 
-function jumpTo(i) {
-  if (i <= state.maxReached) {
-    state.errors = {};
-    state.stepIndex = i;
-    scheduleSave();
-    render();
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }
+function advance() {
+  const sc = currentScreen();
+  if (sc.kind === "review") submit(); else goNext();
+}
+
+function jumpToKey(key) {
+  const screens = getScreens();
+  const i = screens.findIndex((s) => s.key === key);
+  if (i >= 0) navigate(i, i < state.stepIndex ? "back" : "forward");
+}
+
+function jumpToSection(sectionKey) {
+  const screens = getScreens();
+  const i = screens.findIndex((s) => s.section === sectionKey);
+  if (i >= 0) navigate(i, "back");
 }
 
 function toggleService(id) {
   const idx = state.selectedServices.indexOf(id);
   if (idx >= 0) state.selectedServices.splice(idx, 1);
   else state.selectedServices.push(id);
-  const steps = getSteps();
-  if (state.stepIndex > steps.length - 1) state.stepIndex = steps.length - 1;
+  delete state.errors._services;
   scheduleSave();
+  state.animDir = null;
   render();
 }
 
 function setAnswer(id, val) {
   state.answers[id] = val;
+  delete state.errors[id];
   scheduleSave();
+  state.animDir = null;
   render();
 }
 
-function setClient(id, val) {
-  state.clientInfo[id] = val;
-  scheduleSave();
+// Single-choice questions advance on their own, like a tap-through quiz.
+function chooseSingle(id, val) {
+  setAnswer(id, val);
+  const key = currentScreen().key;
+  clearTimeout(autoTimer);
+  autoTimer = setTimeout(() => {
+    const sc = currentScreen();
+    if (state.phase === "wizard" && sc && sc.key === key) goNext();
+  }, 300);
 }
 
-async function submit() {
-  if (!validateStep()) { render(); return; }
-
-  state.submitState = "sending";
-  state.submitError = "";
-  state.phase = "confirm";
-  render();
-  window.scrollTo({ top: 0, behavior: "smooth" });
-
-  const steps = getSteps();
-  const fallback = buildMailtoLink({
-    projectId: state.projectId,
-    clientInfo: state.clientInfo,
-    selectedServices: state.selectedServices,
-    answers: state.answers,
-    steps,
-  });
-  state.mailtoLink = fallback;
-
-  try {
-    await sendBrief({
-      projectId: state.projectId,
-      clientInfo: state.clientInfo,
-      selectedServices: state.selectedServices,
-      answers: state.answers,
-      steps,
-    });
-    storage.remove(DRAFT_KEY);
-    state.submitState = "sent";
-    render();
-  } catch (err) {
-    state.submitState = "error";
-    state.submitError = err.message || "Could not send your brief.";
-    render();
-  }
-}
-
-function startNew() {
+function resetState() {
+  clearTimeout(autoTimer);
   state.projectId = genProjectId();
   state.clientInfo = {};
   state.selectedServices = [];
   state.answers = {};
   state.stepIndex = 0;
-  state.maxReached = 0;
   state.errors = {};
   state.submitState = "idle";
   state.submitError = "";
   state.mailtoLink = "";
+  state.saveState = "idle";
   state.phase = "wizard";
+  state.animDir = "fade";
   storage.remove(DRAFT_KEY);
+}
+
+function startNew() {
+  resetState();
   render();
   window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function discardDraft() {
+  resetState();
+  render();
 }
 
 function resumeDraft() {
@@ -475,25 +552,14 @@ function resumeDraft() {
   state.selectedServices = d.selectedServices || [];
   state.answers = d.answers || {};
   state.stepIndex = d.stepIndex || 0;
-  state.maxReached = d.stepIndex || 0;
   state.phase = "wizard";
-  render();
-}
-
-function discardDraft() {
-  storage.remove(DRAFT_KEY);
-  state.projectId = genProjectId();
-  state.clientInfo = {};
-  state.selectedServices = [];
-  state.answers = {};
-  state.stepIndex = 0;
-  state.maxReached = 0;
-  state.phase = "wizard";
+  state.animDir = "fade";
+  state.focusPending = true;
   render();
 }
 
 function scheduleSave() {
-  if (state.phase !== "wizard") return;
+  if (state.phase !== "wizard" || !hasProgress()) return;
   state.saveState = "saving";
   updateHeaderSave();
   if (saveTimer) clearTimeout(saveTimer);
@@ -507,7 +573,49 @@ function scheduleSave() {
     }));
     state.saveState = "saved";
     updateHeaderSave();
-  }, 600);
+  }, 500);
+}
+
+async function submit() {
+  // Make sure nothing required was skipped (e.g. after editing from the review).
+  const screens = getScreens();
+  for (let i = 1; i < screens.length - 1; i++) {
+    const errs = validateScreen(screens[i]);
+    if (Object.keys(errs).length) {
+      state.errors = errs;
+      state.stepIndex = i;
+      state.animDir = "back";
+      state.focusPending = true;
+      state.shake = true;
+      render();
+      return;
+    }
+  }
+
+  state.submitState = "sending";
+  state.submitError = "";
+  state.phase = "confirm";
+  render();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+
+  const steps = getSections();
+  state.mailtoLink = buildMailtoLink({
+    projectId: state.projectId, clientInfo: state.clientInfo,
+    selectedServices: state.selectedServices, answers: state.answers, steps,
+  });
+
+  try {
+    await sendBrief({
+      projectId: state.projectId, clientInfo: state.clientInfo,
+      selectedServices: state.selectedServices, answers: state.answers, steps,
+    });
+    storage.remove(DRAFT_KEY);
+    state.submitState = "sent";
+  } catch (err) {
+    state.submitState = "error";
+    state.submitError = err.message || "Could not send your brief.";
+  }
+  render();
 }
 
 /* ======================================================================= */
@@ -516,6 +624,8 @@ function scheduleSave() {
 
 const appEl = document.getElementById("app");
 const headerRightEl = document.getElementById("headerRight");
+const progressEl = document.getElementById("progress");
+const isTouch = window.matchMedia("(pointer: coarse)").matches;
 
 function esc(s) {
   if (s === undefined || s === null) return "";
@@ -526,299 +636,343 @@ function esc(s) {
 
 function updateHeaderSave() {
   if (state.phase !== "wizard") {
-    headerRightEl.innerHTML = state.projectId
-      ? '<span class="pid">' + esc(state.projectId) + '</span>'
-      : "";
+    headerRightEl.innerHTML = state.projectId ? '<span class="pid">' + esc(state.projectId) + "</span>" : "";
     return;
   }
   const saveIcon = state.saveState === "saving"
-    ? '<span class="save-indicator"><svg class="spin" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg> Saving…</span>'
+    ? '<span class="save-indicator">' + svg('<path d="M21 12a9 9 0 1 1-6.219-8.56"/>', 12, 2.5).replace("<svg", '<svg class="spin"') + " Saving…</span>"
     : state.saveState === "saved"
-      ? '<span class="save-indicator"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg> Saved</span>'
-      : '';
-  headerRightEl.innerHTML = saveIcon + '<span class="pid">' + esc(state.projectId) + '</span>';
+      ? '<span class="save-indicator">' + checkIcon(12, 2.5) + " Saved</span>"
+      : "";
+  headerRightEl.innerHTML = saveIcon + '<span class="pid">' + esc(state.projectId) + "</span>";
 }
 
-function render() {
-  const steps = getSteps();
-  if (state.stepIndex > steps.length - 1) state.stepIndex = steps.length - 1;
-  const current = steps[state.stepIndex];
-  const progressPct = Math.round(((state.stepIndex + 1) / steps.length) * 100);
+/* ---- segmented progress bar -------------------------------------------- */
 
+let progressSig = "";
+
+function updateProgress(screens, idx) {
+  const show = state.phase === "wizard" && idx > 0;
+  progressEl.classList.toggle("progress-hidden", !show);
+  if (!show) return;
+
+  // group consecutive screens (excluding welcome + review) into sections
+  const groups = [];
+  screens.forEach((s, i) => {
+    if (s.kind === "welcome" || s.kind === "review") return;
+    const last = groups[groups.length - 1];
+    if (last && last.section === s.section) { last.end = i; last.count++; }
+    else groups.push({ section: s.section, title: s.sectionTitle, start: i, end: i, count: 1 });
+  });
+
+  const sig = groups.map((g) => g.section + ":" + g.count).join("|");
+  if (sig !== progressSig) {
+    progressSig = sig;
+    progressEl.innerHTML = groups.map((g) =>
+      '<span class="seg" style="flex-grow:' + g.count + '"><i></i></span>'
+    ).join("");
+  }
+  const fills = progressEl.querySelectorAll(".seg > i");
+  groups.forEach((g, n) => {
+    let pct = 0;
+    if (idx > g.end) pct = 100;
+    else if (idx >= g.start) pct = ((idx - g.start) / g.count) * 100;
+    if (fills[n]) fills[n].style.width = pct + "%";
+  });
+}
+
+/* ---- main render ------------------------------------------------------ */
+
+function render() {
   updateHeaderSave();
 
   if (state.phase === "boot") {
-    appEl.innerHTML = '<div class="center-pad"><svg class="spin" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg></div>';
+    appEl.innerHTML = '<div class="center-pad">' + svg('<path d="M21 12a9 9 0 1 1-6.219-8.56"/>', 22, 2.5).replace("<svg", '<svg class="spin"') + "</div>";
+    updateProgress([], 0);
     return;
   }
 
   if (state.phase === "resume" && state.draftPreview) {
+    updateProgress([], 0);
     appEl.innerHTML =
       '<div class="shell"><div class="info-card">' +
         sparkleIcon() +
-        '<h2>Continue where you left off?</h2>' +
-        '<p>We found a saved brief in progress.</p>' +
-        '<div class="info-meta"><span>Project ID</span><strong>' + esc(state.draftPreview.projectId) + '</strong></div>' +
+        "<h2>Continue where you left off?</h2>" +
+        "<p>We found a saved brief in progress.</p>" +
+        '<div class="info-meta"><span>Project ID</span><strong>' + esc(state.draftPreview.projectId) + "</strong></div>" +
         '<div class="info-actions">' +
           '<button class="btn-primary" id="resumeBtn">Resume brief</button>' +
           '<button class="btn-ghost" id="discardBtn">Start over</button>' +
-        '</div>' +
-      '</div></div>';
+        "</div>" +
+      "</div></div>";
     document.getElementById("resumeBtn").onclick = resumeDraft;
     document.getElementById("discardBtn").onclick = discardDraft;
     return;
   }
 
-  if (state.phase === "wizard" && current) {
+  if (state.phase === "wizard") {
+    const screens = getScreens();
+    const sc = currentScreen();
+    const idx = state.stepIndex;
+    const anim = state.animDir === "forward" ? " enter-fwd" : state.animDir === "back" ? " enter-back" : state.animDir === "fade" ? " enter-fade" : "";
+    const shake = state.shake ? " shake" : "";
+
     appEl.innerHTML =
-      '<div class="shell">' +
-        renderRail(steps, state.stepIndex, state.maxReached, progressPct) +
-        '<div class="main">' +
-          renderMobileProgress(steps, state.stepIndex, progressPct) +
-          '<div class="card" id="card">' +
-            renderStepContent(current, steps) +
-            renderNav(current) +
-          '</div>' +
-        '</div>' +
-      '</div>';
-    bindWizardEvents(current, steps);
+      '<div class="stage">' +
+        '<section class="screen' + anim + '" aria-labelledby="stepTitle">' +
+          '<div class="screen-inner' + shake + '">' + renderScreen(sc, screens, idx) + "</div>" +
+        "</section>" +
+      "</div>";
+
+    updateProgress(screens, idx);
+    bindEvents();
+
+    if (state.focusPending) {
+      const target = (!isTouch && appEl.querySelector("[data-autofocus]")) || document.getElementById("stepTitle");
+      if (target) target.focus({ preventScroll: true });
+    }
+    state.animDir = null;
+    state.focusPending = false;
+    state.shake = false;
     return;
   }
 
   if (state.phase === "confirm") {
+    updateProgress([], 0);
     let icon, title, body, actions;
     if (state.submitState === "sent") {
-      icon = '<div class="confirm-icon">' + checkCircleIcon(28) + '</div>';
+      icon = '<div class="confirm-icon pop">' + checkCircleIcon(34) + "</div>";
       title = "Your project brief has been submitted.";
-      body = 'We\'ve received it and will get back to you shortly. Your reference number is below.';
-      actions = '<button class="btn-primary" id="newBtn">' + rotateIcon() + ' Start a new brief</button>';
+      body = "We've received it and will get back to you shortly. Your reference number is below.";
+      actions = '<button class="btn-primary" id="newBtn">' + rotateIcon() + " Start a new brief</button>";
     } else if (state.submitState === "sending") {
-      icon = '<svg class="spin" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>';
+      icon = svg('<path d="M21 12a9 9 0 1 1-6.219-8.56"/>', 28, 2.2).replace("<svg", '<svg class="spin"');
       title = "Sending your brief…";
       body = "One moment while we deliver it.";
       actions = "";
     } else {
-      icon = '<div class="confirm-icon error">' + xIcon(28) + '</div>';
+      icon = '<div class="confirm-icon error">' + xIcon(28) + "</div>";
       title = "We couldn't send it automatically.";
-      body = esc(state.submitError) + ' You can send it manually instead — your email app will open pre-filled.';
+      body = esc(state.submitError) + " You can send it manually instead — your email app will open pre-filled.";
       actions =
         '<button class="btn-ghost" id="mailtoBtn">Open email app</button>' +
-        '<button class="btn-primary" id="newBtn">' + rotateIcon() + ' Start a new brief</button>';
+        '<button class="btn-primary" id="newBtn">' + rotateIcon() + " Start a new brief</button>";
     }
     appEl.innerHTML =
       '<div class="shell"><div class="info-card">' +
-        icon +
-        '<h2>' + title + '</h2>' +
-        '<p>' + body + '</p>' +
-        '<div class="info-meta"><span>Project ID</span><strong>' + esc(state.projectId) + '</strong></div>' +
-        '<div class="info-actions">' + actions + '</div>' +
-      '</div></div>';
-
+        icon + "<h2>" + title + "</h2><p>" + body + "</p>" +
+        '<div class="info-meta"><span>Project ID</span><strong>' + esc(state.projectId) + "</strong></div>" +
+        '<div class="info-actions">' + actions + "</div>" +
+      "</div></div>";
     const newBtn = document.getElementById("newBtn");
     if (newBtn) newBtn.onclick = startNew;
     const mailtoBtn = document.getElementById("mailtoBtn");
     if (mailtoBtn) mailtoBtn.onclick = () => { window.location.href = state.mailtoLink; };
-    return;
   }
 }
 
-function renderRail(steps, stepIndex, maxReached, progressPct) {
-  const items = steps.map((s, i) => {
-    const cls = i === stepIndex ? "rail-active" : i < stepIndex ? "rail-done" : i <= maxReached ? "rail-visited" : "rail-upcoming";
-    const num = i < stepIndex ? checkIcon(11, 3) : (i + 1);
-    const disabled = i > maxReached ? " disabled" : "";
-    return '<li><button class="rail-item ' + cls + '" data-jump="' + i + '"' + disabled + '><span class="rail-num">' + num + '</span>' + esc(s.title) + '</button></li>';
-  }).join("");
+/* ---- screens ---------------------------------------------------------- */
 
-  return '<div class="rail">' +
-    '<div class="rail-progress">' +
-      '<div class="rail-progress-track"><div class="rail-progress-fill" style="width:' + progressPct + '%"></div></div>' +
-      '<span>' + progressPct + '% complete</span>' +
-    '</div>' +
-    '<ol class="rail-list">' + items + '</ol>' +
-  '</div>';
+function renderScreen(sc, screens, idx) {
+  if (sc.kind === "welcome") return renderWelcome();
+
+  const total = screens.length - 2; // minus welcome + review
+  const counter = sc.kind === "review" ? "" : '<span class="eyebrow-count">' + idx + " / " + total + "</span>";
+  const sub = sc.kind === "question" && sc.q.section && sc.q.section !== sc.sectionTitle ? " · " + esc(sc.q.section) : "";
+  const eyebrow = '<div class="eyebrow"><span>' + esc(sc.sectionTitle) + sub + "</span>" + counter + "</div>";
+
+  let body = "";
+  if (sc.kind === "client") body = renderClientScreen(sc);
+  else if (sc.kind === "services") body = renderServicesScreen();
+  else if (sc.kind === "question") body = renderQuestionScreen(sc);
+  else if (sc.kind === "review") body = renderReviewScreen();
+
+  return eyebrow + body + renderActions(sc);
 }
 
-function renderMobileProgress(steps, stepIndex, progressPct) {
-  return '<div class="mobile-progress">' +
-    '<div class="mobile-progress-top"><span>' + esc(steps[stepIndex].title) + '</span><span>' + progressPct + '%</span></div>' +
-    '<div class="rail-progress-track"><div class="rail-progress-fill" style="width:' + progressPct + '%"></div></div>' +
-  '</div>';
+function renderWelcome() {
+  return '<div class="welcome">' +
+    '<div class="welcome-mark">' + sparkleIcon() + "</div>" +
+    '<h1 class="hero-title" id="stepTitle" tabindex="-1">Let\'s shape your project.</h1>' +
+    '<p class="hero-sub">A few quick questions, one at a time. We\'ll only ask what\'s relevant to what you need.</p>' +
+    '<ul class="welcome-points">' +
+      "<li>" + clockIcon() + "About 5 minutes</li>" +
+      "<li>" + saveIcon() + "Saves as you go</li>" +
+      "<li>" + keyboardIcon() + "Works with your keyboard</li>" +
+    "</ul>" +
+    '<button class="btn-primary btn-lg" id="startBtn" data-autofocus>Start your brief ' + arrowRightIcon(16) + "</button>" +
+  "</div>";
 }
 
-function renderNav(current) {
-  const backDisabled = state.stepIndex === 0 ? " disabled" : "";
-  const right = current.kind === "review"
-    ? '<button class="btn-primary" id="submitBtn">' + (state.submitState === "sending" ? '<svg class="spin" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg> Sending…' : 'Submit brief ' + checkIcon(16)) + '</button>'
-    : '<button class="btn-primary" id="nextBtn">Continue ' + arrowRightIcon(16) + '</button>';
-  return '<div class="nav">' +
-    '<button class="btn-ghost" id="backBtn"' + backDisabled + '>' + arrowLeftIcon(16) + ' Back</button>' +
-    right +
-  '</div>';
+function fieldError(id) {
+  return state.errors[id] ? '<p class="field-error" role="alert" data-err="' + esc(id) + '">' + esc(state.errors[id]) + "</p>" : "";
 }
 
-function renderStepContent(current, steps) {
-  if (current.kind === "client") return renderClientStep();
-  if (current.kind === "services") return renderServicesStep();
-  if (current.kind === "questions") return renderQuestionsStep(current);
-  if (current.kind === "review") return renderReviewStep(steps);
-  return "";
-}
-
-function renderClientStep() {
-  const fields = CLIENT_FIELDS.map((f) => {
-    const err = state.errors[f.id] ? '<p class="field-error">' + esc(state.errors[f.id]) + '</p>' : '';
-    const cls = "input" + (state.errors[f.id] ? " input-err" : "");
+function renderClientScreen(sc) {
+  const fields = sc.fields.map((f, i) => {
+    const attrs = CLIENT_ATTRS[f.id] || {};
+    const hasErr = !!state.errors[f.id];
+    const cls = "input" + (hasErr ? " input-err" : "");
     const val = esc(state.clientInfo[f.id] || "");
-    const label = '<label class="field-label">' + esc(f.label) + (f.required ? '<span class="req">*</span>' : '') + '</label>';
+    const common = 'class="' + cls + '" id="f_' + f.id + '" data-client="' + f.id + '" placeholder="' + esc(f.placeholder || "") + '"' +
+      (hasErr ? ' aria-invalid="true"' : "") + (i === 0 ? " data-autofocus" : "") +
+      (attrs.autocomplete ? ' autocomplete="' + attrs.autocomplete + '"' : "") +
+      (attrs.inputmode ? ' inputmode="' + attrs.inputmode + '"' : "");
     const input = f.type === "textarea"
-      ? '<textarea class="' + cls + '" rows="3" data-client="' + f.id + '" placeholder="' + esc(f.placeholder || '') + '">' + val + '</textarea>'
-      : '<input class="' + cls + '" type="' + f.type + '" data-client="' + f.id + '" placeholder="' + esc(f.placeholder || '') + '" value="' + val + '" />';
-    return '<div class="field">' + label + input + err + '</div>';
+      ? '<textarea ' + common + ' rows="4">' + val + "</textarea>"
+      : '<input ' + common + ' type="' + (attrs.type || "text") + '" value="' + val + '" />';
+    return '<div class="field"><label class="field-label" for="f_' + f.id + '">' + esc(f.label) +
+      (f.required ? '<span class="req">*</span>' : '<span class="opt">Optional</span>') + "</label>" + input + fieldError(f.id) + "</div>";
   }).join("");
 
-  return '<div>' +
-    '<h1 class="step-title">Let\'s start with the basics</h1>' +
-    '<p class="step-subtitle">A little about you and your business.</p>' +
-    '<div class="field-stack">' + fields + '</div>' +
-  '</div>';
+  return '<h1 class="q-title" id="stepTitle" tabindex="-1">' + esc(sc.title) + "</h1>" +
+    (sc.sub ? '<p class="q-desc">' + esc(sc.sub) + "</p>" : "") +
+    '<div class="fields">' + fields + "</div>";
 }
 
-function renderServicesStep() {
+function renderServicesScreen() {
   const cards = SERVICE_CARDS.map((c) => {
     const active = state.selectedServices.includes(c.id);
-    return '<button type="button" class="service-card' + (active ? ' service-card-active' : '') + '" data-service="' + c.id + '">' +
-      '<span class="service-icon">' + esc(c.icon) + '</span>' +
-      '<span class="service-name">' + esc(c.name) + '</span>' +
-      '<span class="service-desc">' + esc(c.desc) + '</span>' +
-      '<span class="service-check' + (active ? ' service-check-active' : '') + '">' + (active ? checkIcon(12, 3) : '') + '</span>' +
-    '</button>';
+    return '<button type="button" class="service-card' + (active ? " service-card-active" : "") + '" data-service="' + c.id + '" aria-pressed="' + active + '">' +
+      '<span class="service-icon">' + esc(c.icon) + "</span>" +
+      '<span class="service-name">' + esc(c.name) + "</span>" +
+      '<span class="service-desc">' + esc(c.desc) + "</span>" +
+      '<span class="service-check' + (active ? " service-check-active" : "") + '">' + (active ? checkIcon(12, 3) : "") + "</span>" +
+    "</button>";
   }).join("");
-  const err = state.errors._services ? '<p class="field-error" style="margin-top:14px">' + esc(state.errors._services) + '</p>' : '';
-  return '<div>' +
-    '<h1 class="step-title">What are you looking for?</h1>' +
-    '<p class="step-subtitle">Select everything that applies — we\'ll only ask what\'s relevant.</p>' +
-    '<div class="service-grid">' + cards + '</div>' +
-    err +
-  '</div>';
+  const err = state.errors._services ? '<p class="field-error" role="alert" data-err="_services">' + esc(state.errors._services) + "</p>" : "";
+  return '<h1 class="q-title" id="stepTitle" tabindex="-1">What are you looking for?</h1>' +
+    '<p class="q-desc">Select everything that applies. We\'ll only ask what\'s relevant.</p>' +
+    '<div class="service-grid">' + cards + "</div>" + err;
 }
 
-function renderQuestionsStep(current) {
-  const visible = current.questions.filter((q) => isVisible(q, state.answers));
-  let lastSection = null;
-  const blocks = visible.map((q) => {
-    const showHeader = q.section && q.section !== lastSection;
-    lastSection = q.section;
-    const header = showHeader ? '<div class="section-heading">' + esc(q.section) + '</div>' : '';
-    return '<div>' + header + renderQuestionField(q) + '</div>';
-  }).join("");
+function renderQuestionScreen(sc) {
+  const q = sc.q;
 
-  return '<div>' +
-    '<h1 class="step-title">' + esc(current.title) + '</h1>' +
-    (current.subtitle ? '<p class="step-subtitle">' + esc(current.subtitle) + '</p>' : '') +
-    '<div class="field-stack">' + blocks + '</div>' +
-  '</div>';
-}
+  // Business name was already given on the first screens: pre-fill, don't re-ask.
+  if (q.id === "business_name" && isEmpty(state.answers.business_name) && !isEmpty(state.clientInfo.business_name)) {
+    state.answers.business_name = state.clientInfo.business_name;
+  }
 
-function renderQuestionField(q) {
-  const err = state.errors[q.id] ? '<p class="field-error">' + esc(state.errors[q.id]) + '</p>' : '';
-  const label = '<label class="field-label">' + esc(q.question) + (q.required ? '<span class="req">*</span>' : '') + '</label>';
-  const desc = q.description ? '<p class="field-desc">' + esc(q.description) + '</p>' : '';
   const val = state.answers[q.id];
-  const errCls = state.errors[q.id] ? " input-err" : "";
-
+  const hasErr = !!state.errors[q.id];
+  const errCls = hasErr ? " input-err" : "";
+  const aria = hasErr ? ' aria-invalid="true"' : "";
   let input = "";
+
   if (q.type === "textarea") {
-    input = '<textarea class="textarea' + errCls + '" rows="3" data-q="' + q.id + '" placeholder="' + esc(q.placeholder || '') + '">' + esc(val || "") + '</textarea>';
+    input = '<textarea class="textarea textarea-lg' + errCls + '" rows="4" data-q="' + q.id + '" data-autofocus aria-label="' + esc(q.question) + '"' + aria +
+      ' placeholder="Type your answer here…">' + esc(val || "") + "</textarea>";
   } else if (q.type === "single_choice") {
-    input = '<div class="option-grid">' + q.options.map((opt) =>
-      '<button type="button" class="option' + (val === opt ? ' option-active' : '') + '" data-q-single="' + q.id + '" data-val="' + esc(opt) + '">' +
-        '<span class="radio-dot' + (val === opt ? ' radio-dot-active' : '') + '"></span>' + esc(opt) +
-      '</button>'
-    ).join("") + '</div>';
+    input = '<div class="option-grid" role="radiogroup" aria-label="' + esc(q.question) + '">' + q.options.map((opt, i) => {
+      const on = val === opt;
+      return '<button type="button" role="radio" aria-checked="' + on + '" class="option' + (on ? " option-active" : "") + '" data-q-single="' + q.id + '" data-val="' + esc(opt) + '">' +
+        '<span class="key">' + String.fromCharCode(65 + i) + "</span>" + '<span class="option-label">' + esc(opt) + "</span>" +
+        '<span class="option-tick">' + (on ? checkIcon(14, 3) : "") + "</span>" +
+      "</button>";
+    }).join("") + "</div>";
   } else if (q.type === "multi_choice") {
     const arr = val || [];
-    input = '<div class="chip-row">' + q.options.map((opt) => {
-      const active = arr.includes(opt);
-      return '<button type="button" class="chip' + (active ? ' chip-active' : '') + '" data-q-multi="' + q.id + '" data-val="' + esc(opt) + '">' +
-        (active ? checkIcon(13, 3) : '') + esc(opt) +
-      '</button>';
-    }).join("") + '</div>';
+    input = '<div class="chip-row" role="group" aria-label="' + esc(q.question) + '">' + q.options.map((opt) => {
+      const on = arr.includes(opt);
+      return '<button type="button" aria-pressed="' + on + '" class="chip' + (on ? " chip-active" : "") + '" data-q-multi="' + q.id + '" data-val="' + esc(opt) + '">' +
+        (on ? checkIcon(13, 3) : "") + esc(opt) + "</button>";
+    }).join("") + "</div>";
   } else if (q.type === "file") {
     const files = val || [];
     const chips = files.map((f, i) =>
-      '<div class="file-chip">' + fileIcon(13) + '<span>' + esc(f.name) + '</span>' +
-        '<button type="button" data-file-remove="' + q.id + '" data-idx="' + i + '" aria-label="Remove file">' + xIcon(12) + '</button>' +
-      '</div>'
+      '<div class="file-chip">' + fileIcon(13) + "<span>" + esc(f.name) + "</span>" +
+        '<button type="button" data-file-remove="' + q.id + '" data-idx="' + i + '" aria-label="Remove ' + esc(f.name) + '">' + xIcon(12) + "</button>" +
+      "</div>"
     ).join("");
-    input = '<div class="dropzone" data-q-file="' + q.id + '">' + uploadIcon(18) +
-      '<span>Drag files here or click to browse</span>' +
-      '<input type="file" multiple style="display:none" data-q-file-input="' + q.id + '" />' +
-    '</div>' + (files.length ? '<div class="file-list">' + chips + '</div>' : '');
+    input = '<div class="dropzone" tabindex="0" role="button" data-q-file="' + q.id + '">' + uploadIcon(22) +
+      "<strong>Drop files here, or click to browse</strong><span>Any format. You can add several.</span>" +
+      '<input type="file" multiple hidden data-q-file-input="' + q.id + '" />' +
+    "</div>" + (files.length ? '<div class="file-list">' + chips + "</div>" : "");
   } else {
-    const type = q.type === "number" ? "number" : q.type === "date" ? "date" : q.type === "url" ? "url" : q.type === "email" ? "email" : "text";
-    input = '<input class="input' + errCls + '" type="' + type + '" data-q="' + q.id + '" placeholder="' + esc(q.placeholder || '') + '" value="' + esc(val || "") + '" />';
+    const type = q.type === "number" ? "number" : q.type === "date" ? "date" : q.type === "url" ? "url" : "text";
+    const extra = q.type === "number" ? ' inputmode="numeric" min="1"' : q.type === "date" ? ' min="' + new Date().toISOString().slice(0, 10) + '"' : q.type === "url" ? ' inputmode="url"' : "";
+    const ph = q.type === "url" ? "https://" : q.type === "number" ? "e.g. 3" : q.type === "date" ? "" : "Type your answer here…";
+    input = '<input class="input input-lg' + errCls + '" type="' + type + '"' + extra + ' data-q="' + q.id + '" data-autofocus aria-label="' + esc(q.question) + '"' + aria +
+      ' placeholder="' + ph + '" value="' + esc(val || "") + '" />';
   }
 
-  return '<div class="field">' + label + desc + input + err + '</div>';
+  return '<h1 class="q-title" id="stepTitle" tabindex="-1">' + esc(q.question) + (q.required ? '<span class="req">*</span>' : "") + "</h1>" +
+    (q.description ? '<p class="q-desc">' + esc(q.description) + "</p>" : "") +
+    '<div class="answer">' + input + fieldError(q.id) + "</div>";
 }
 
-function renderReviewStep(steps) {
+function nextLabel(sc) {
+  if (sc.kind === "review") return "";
+  const skip = isScreenOptional(sc) && isScreenEmpty(sc);
+  return (skip ? "Skip" : "Continue") + " " + arrowRightIcon(16);
+}
+
+function renderActions(sc) {
+  const back = '<button type="button" class="btn-icon" id="backBtn" aria-label="Go back">' + arrowLeftIcon(18) + "</button>";
+  let primary;
+  if (sc.kind === "review") {
+    primary = '<button class="btn-primary btn-lg" id="submitBtn">Submit brief ' + checkIcon(16) + "</button>";
+  } else {
+    primary = '<button class="btn-primary btn-lg" id="nextBtn">' + nextLabel(sc) + "</button>";
+  }
+  let hint = "";
+  if (sc.kind === "question" && sc.q.type === "textarea") hint = "<kbd>Ctrl</kbd> + <kbd>Enter</kbd> to continue";
+  else if (sc.kind === "question" && sc.q.type === "single_choice") hint = "Press <kbd>A</kbd>–<kbd>" + String.fromCharCode(64 + sc.q.options.length) + "</kbd> to choose";
+  else if (sc.kind === "client" || (sc.kind === "question" && !["multi_choice", "file"].includes(sc.q.type))) hint = "press <kbd>Enter ↵</kbd>";
+  return '<div class="actions">' + back + primary + (hint ? '<span class="kbd-hint">' + hint + "</span>" : "") + "</div>";
+}
+
+/* ---- review ----------------------------------------------------------- */
+
+function renderReviewScreen() {
   const serviceNames = state.selectedServices
     .map((id) => (SERVICE_CARDS.find((c) => c.id === id) || {}).name)
     .filter(Boolean);
 
-  const clientBlock = reviewBlock("Client", 0,
+  const clientBlock = reviewBlock("Client", 'data-jump-key="client_0"',
     reviewRow("Name", state.clientInfo.full_name) +
     reviewRow("Business", state.clientInfo.business_name) +
     reviewRow("Email", state.clientInfo.email) +
     reviewRow("Phone", state.clientInfo.phone) +
+    reviewRow("Website", state.clientInfo.website) +
+    reviewRow("Social", state.clientInfo.social) +
     reviewRow("Location", state.clientInfo.location) +
-    reviewRow("Industry", state.clientInfo.industry)
+    reviewRow("Industry", state.clientInfo.industry) +
+    reviewRow("About", state.clientInfo.description)
   );
 
-  const servicesBlock = reviewBlock("Services", 1,
-    '<div class="review-badges">' + serviceNames.map((n) => '<span class="review-badge">' + esc(n) + '</span>').join("") + '</div>'
+  const servicesBlock = reviewBlock("Services", 'data-jump-key="services"',
+    '<div class="review-badges">' + serviceNames.map((n) => '<span class="review-badge">' + esc(n) + "</span>").join("") + "</div>"
   );
 
-  const questionBlocks = steps
-    .map((s, idx) => ({ s, idx }))
-    .filter(({ s }) => s.kind === "questions")
-    .map(({ s, idx }) => {
-      const visible = s.questions.filter((q) => isVisible(q, state.answers) && !isEmpty(state.answers[q.id]));
-      if (visible.length === 0) return "";
-      const rows = visible.map((q) => reviewRow(q.question, formatAnswerValue(state.answers[q.id]))).join("");
-      return reviewBlock(s.title, idx, rows);
-    })
-    .join("");
+  const questionBlocks = getSections().filter((s) => s.kind === "questions").map((s) => {
+    const visible = s.questions.filter((q) => isVisible(q, state.answers) && !isEmpty(state.answers[q.id]));
+    if (visible.length === 0) return "";
+    const rows = visible.map((q) => reviewRow(q.question, formatAnswerValue(state.answers[q.id]))).join("");
+    return reviewBlock(s.title, 'data-jump-section="' + s.key + '"', rows);
+  }).join("");
 
-  return '<div>' +
-    '<h1 class="step-title">Review your brief</h1>' +
-    '<p class="step-subtitle">Take a look before you send it over — you can jump back to edit anything.</p>' +
-    clientBlock + servicesBlock + questionBlocks +
-  '</div>';
+  return '<h1 class="q-title" id="stepTitle" tabindex="-1">Review your brief</h1>' +
+    '<p class="q-desc">Take a look before you send it over. You can jump back to edit anything.</p>' +
+    '<div class="review">' + clientBlock + servicesBlock + questionBlocks + "</div>";
 }
 
-function reviewBlock(title, editIdx, body) {
-  return '<div class="review-block">' +
-    '<div class="review-block-head">' +
-      '<h3>' + esc(title) + '</h3>' +
-      '<button type="button" class="edit-btn" data-jump="' + editIdx + '">' + pencilIcon(12) + ' Edit</button>' +
-    '</div>' +
-    '<div>' + body + '</div>' +
-  '</div>';
+function reviewBlock(title, jumpAttr, body) {
+  return '<div class="review-block"><div class="review-block-head"><h3>' + esc(title) + "</h3>" +
+    '<button type="button" class="edit-btn" ' + jumpAttr + ">" + pencilIcon(12) + " Edit</button></div><div>" + body + "</div></div>";
 }
 
 function reviewRow(label, value) {
-  const v = (value && value !== "") ? value : "—";
-  return '<div class="review-row">' +
-    '<span class="review-row-label">' + esc(label) + '</span>' +
-    '<span class="review-row-value">' + esc(v) + '</span>' +
-  '</div>';
+  if (isEmpty(value)) return "";
+  return '<div class="review-row"><span class="review-row-label">' + esc(label) + "</span>" +
+    '<span class="review-row-value">' + esc(value) + "</span></div>";
 }
 
+/* ---- icons ------------------------------------------------------------ */
+
 function svg(path, size, stroke) {
-  return '<svg width="' + size + '" height="' + size + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="' + (stroke || 2) + '" stroke-linecap="round" stroke-linejoin="round">' + path + '</svg>';
+  return '<svg width="' + size + '" height="' + size + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="' + (stroke || 2) + '" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + path + "</svg>";
 }
 function checkIcon(size, stroke) { return svg('<path d="M20 6 9 17l-5-5"/>', size || 16, stroke || 2.5); }
 function xIcon(size) { return svg('<path d="M18 6 6 18"/><path d="m6 6 12 12"/>', size || 16); }
@@ -829,17 +983,34 @@ function fileIcon(size) { return svg('<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 
 function pencilIcon(size) { return svg('<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/>', size || 14); }
 function checkCircleIcon(size) { return svg('<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>', size || 24); }
 function rotateIcon() { return svg('<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>', 15); }
-function sparkleIcon() { return svg('<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/>', 20); }
+function sparkleIcon() { return svg('<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/>', 22); }
+function clockIcon() { return svg('<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>', 15); }
+function saveIcon() { return svg('<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>', 15); }
+function keyboardIcon() { return svg('<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"/>', 15); }
 
 /* ======================================================================= */
 /*  EVENT BINDING                                                          */
 /* ======================================================================= */
 
-function bindWizardEvents(current, steps) {
-  appEl.querySelectorAll("[data-jump]").forEach((el) => {
-    el.addEventListener("click", () => jumpTo(parseInt(el.dataset.jump, 10)));
-  });
+function refreshNextLabel() {
+  const btn = document.getElementById("nextBtn");
+  if (btn) btn.innerHTML = nextLabel(currentScreen());
+}
 
+function clearError(id) {
+  if (!state.errors[id]) return;
+  delete state.errors[id];
+  const el = appEl.querySelector('[data-err="' + id + '"]');
+  if (el) el.remove();
+  const inp = appEl.querySelector('[data-client="' + id + '"],[data-q="' + id + '"]');
+  if (inp) { inp.classList.remove("input-err"); inp.removeAttribute("aria-invalid"); }
+}
+
+function bindEvents() {
+  const on = (sel, evt, fn) => appEl.querySelectorAll(sel).forEach((el) => el.addEventListener(evt, (e) => fn(el, e)));
+
+  const startBtn = document.getElementById("startBtn");
+  if (startBtn) startBtn.addEventListener("click", goNext);
   const backBtn = document.getElementById("backBtn");
   if (backBtn) backBtn.addEventListener("click", goBack);
   const nextBtn = document.getElementById("nextBtn");
@@ -847,45 +1018,45 @@ function bindWizardEvents(current, steps) {
   const submitBtn = document.getElementById("submitBtn");
   if (submitBtn) submitBtn.addEventListener("click", submit);
 
-  appEl.querySelectorAll("[data-client]").forEach((el) => {
-    el.addEventListener("input", (e) => setClient(el.dataset.client, e.target.value));
+  on("[data-jump-key]", "click", (el) => jumpToKey(el.dataset.jumpKey));
+  on("[data-jump-section]", "click", (el) => jumpToSection(el.dataset.jumpSection));
+
+  on("[data-client]", "input", (el, e) => {
+    state.clientInfo[el.dataset.client] = e.target.value;
+    clearError(el.dataset.client);
+    scheduleSave();
+    refreshNextLabel();
   });
 
-  appEl.querySelectorAll("[data-service]").forEach((el) => {
-    el.addEventListener("click", () => toggleService(el.dataset.service));
+  on("[data-q]", "input", (el, e) => {
+    state.answers[el.dataset.q] = e.target.value;
+    clearError(el.dataset.q);
+    scheduleSave();
+    refreshNextLabel();
   });
 
-  appEl.querySelectorAll("[data-q]").forEach((el) => {
-    el.addEventListener("input", (e) => {
-      state.answers[el.dataset.q] = e.target.value;
-      scheduleSave();
-    });
-  });
+  on("[data-service]", "click", (el) => toggleService(el.dataset.service));
+  on("[data-q-single]", "click", (el) => chooseSingle(el.dataset.qSingle, el.dataset.val));
 
-  appEl.querySelectorAll("[data-q-single]").forEach((el) => {
-    el.addEventListener("click", () => {
-      setAnswer(el.dataset.qSingle, el.dataset.val);
-    });
-  });
-
-  appEl.querySelectorAll("[data-q-multi]").forEach((el) => {
-    el.addEventListener("click", () => {
-      const id = el.dataset.qMulti;
-      const val = el.dataset.val;
-      const arr = state.answers[id] || [];
-      const idx = arr.indexOf(val);
-      const next = idx >= 0 ? arr.filter((v) => v !== val) : [...arr, val];
-      setAnswer(id, next);
-    });
+  on("[data-q-multi]", "click", (el) => {
+    const id = el.dataset.qMulti;
+    const val = el.dataset.val;
+    const arr = state.answers[id] || [];
+    setAnswer(id, arr.includes(val) ? arr.filter((v) => v !== val) : [...arr, val]);
   });
 
   appEl.querySelectorAll("[data-q-file]").forEach((zone) => {
     const id = zone.dataset.qFile;
     const input = appEl.querySelector('[data-q-file-input="' + id + '"]');
     zone.addEventListener("click", () => input && input.click());
-    zone.addEventListener("dragover", (e) => e.preventDefault());
+    zone.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); input && input.click(); }
+    });
+    zone.addEventListener("dragover", (e) => { e.preventDefault(); zone.classList.add("dropzone-over"); });
+    zone.addEventListener("dragleave", () => zone.classList.remove("dropzone-over"));
     zone.addEventListener("drop", (e) => {
       e.preventDefault();
+      zone.classList.remove("dropzone-over");
       if (e.dataTransfer.files.length) handleFileAdd(id, e.dataTransfer.files);
     });
     if (input) {
@@ -896,22 +1067,44 @@ function bindWizardEvents(current, steps) {
     }
   });
 
-  appEl.querySelectorAll("[data-file-remove]").forEach((el) => {
-    el.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const id = el.dataset.fileRemove;
-      const idx = parseInt(el.dataset.idx, 10);
-      const arr = state.answers[id] || [];
-      setAnswer(id, arr.filter((_, i) => i !== idx));
-    });
+  on("[data-file-remove]", "click", (el, e) => {
+    e.stopPropagation();
+    const id = el.dataset.fileRemove;
+    const idx = parseInt(el.dataset.idx, 10);
+    setAnswer(id, (state.answers[id] || []).filter((_, i) => i !== idx));
   });
 }
 
 function handleFileAdd(id, fileList) {
   const existing = state.answers[id] || [];
-  const next = [...existing, ...Array.from(fileList).map((f) => ({ name: f.name, size: f.size }))];
-  setAnswer(id, next);
+  setAnswer(id, [...existing, ...Array.from(fileList).map((f) => ({ name: f.name, size: f.size }))]);
 }
+
+// Keyboard: Enter = continue, Ctrl/Cmd+Enter in text areas, A–Z picks an option.
+document.addEventListener("keydown", (e) => {
+  if (state.phase !== "wizard" || e.isComposing) return;
+  const sc = currentScreen();
+  if (!sc) return;
+  const tag = e.target.tagName;
+
+  if (e.key === "Enter") {
+    if (tag === "TEXTAREA") {
+      if (e.metaKey || e.ctrlKey) { e.preventDefault(); advance(); }
+      return;
+    }
+    if (tag === "BUTTON" || tag === "A" || e.target.getAttribute("role") === "button") return; // native activation
+    if (sc.kind === "review") return; // never submit by accident
+    e.preventDefault();
+    goNext();
+    return;
+  }
+
+  if (sc.kind === "question" && sc.q.type === "single_choice" &&
+      tag !== "INPUT" && tag !== "TEXTAREA" && !e.metaKey && !e.ctrlKey && !e.altKey && /^[a-z]$/i.test(e.key)) {
+    const i = e.key.toLowerCase().charCodeAt(0) - 97;
+    if (i < sc.q.options.length) { e.preventDefault(); chooseSingle(sc.q.id, sc.q.options[i]); }
+  }
+});
 
 /* ======================================================================= */
 /*  BOOT                                                                   */
@@ -919,11 +1112,8 @@ function handleFileAdd(id, fileList) {
 
 (function boot() {
   const draft = storage.get(DRAFT_KEY);
-  if (draft && draft.value) {
-    state.draftPreview = draft.value;
-    state.phase = "resume";
-  } else if (draft) {
-    state.draftPreview = draft;
+  if (draft && (draft.projectId || (draft.value && draft.value.projectId))) {
+    state.draftPreview = draft.value || draft;
     state.phase = "resume";
   } else {
     state.projectId = genProjectId();
