@@ -265,6 +265,66 @@ async function sendBrief({ projectId, clientInfo, selectedServices, answers, ste
   return data;
 }
 
+function getContactForm() {
+  return document.querySelector('form[name="contact"]');
+}
+
+function formatNetlifyValue(v) {
+  if (Array.isArray(v)) return v.join(", ");
+  if (v === undefined || v === null) return "";
+  return String(v);
+}
+
+function syncNetlifyFormFields() {
+  const form = getContactForm();
+  if (!form) return;
+
+  form.querySelectorAll('[data-netlify-field]').forEach((node) => node.remove());
+
+  const fieldEntries = [];
+  Object.keys(state.clientInfo || {}).forEach((key) => {
+    const value = state.clientInfo[key];
+    if (!isEmpty(value)) fieldEntries.push([key, formatNetlifyValue(value)]);
+  });
+  Object.keys(state.answers || {}).forEach((key) => {
+    const value = state.answers[key];
+    if (!isEmpty(value)) fieldEntries.push([key, formatNetlifyValue(value)]);
+  });
+  if (state.projectId) fieldEntries.push(["project_id", state.projectId]);
+  if (state.selectedServices && state.selectedServices.length) fieldEntries.push(["services", state.selectedServices.join(", ")]);
+
+  const seen = new Set();
+  fieldEntries.forEach(([key, value]) => {
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    const hidden = document.createElement("input");
+    hidden.type = "hidden";
+    hidden.name = key;
+    hidden.value = value;
+    hidden.dataset.netlifyField = key;
+    form.appendChild(hidden);
+  });
+}
+
+async function submitToNetlify() {
+  const form = getContactForm();
+  if (!form) return;
+  syncNetlifyFormFields();
+
+  const formData = new FormData(form);
+  formData.set("form-name", "contact");
+
+  const response = await fetch("/", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams(formData).toString(),
+  });
+
+  if (!response.ok) {
+    throw new Error("Netlify form submission failed");
+  }
+}
+
 const storage = {
   get(key) {
     try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : null; }
@@ -605,6 +665,12 @@ async function submit() {
   });
 
   try {
+    await submitToNetlify();
+  } catch (err) {
+    console.warn("Netlify submit skipped:", err);
+  }
+
+  try {
     await sendBrief({
       projectId: state.projectId, clientInfo: state.clientInfo,
       selectedServices: state.selectedServices, answers: state.answers, steps,
@@ -725,6 +791,7 @@ function render() {
       "</div>";
 
     updateProgress(screens, idx);
+    syncNetlifyFormFields();
     bindEvents();
 
     if (state.focusPending) {
@@ -814,7 +881,7 @@ function renderClientScreen(sc) {
     const hasErr = !!state.errors[f.id];
     const cls = "input" + (hasErr ? " input-err" : "");
     const val = esc(state.clientInfo[f.id] || "");
-    const common = 'class="' + cls + '" id="f_' + f.id + '" data-client="' + f.id + '" placeholder="' + esc(f.placeholder || "") + '"' +
+    const common = 'class="' + cls + '" id="f_' + f.id + '" data-client="' + f.id + '" name="' + f.id + '" placeholder="' + esc(f.placeholder || "") + '"' +
       (hasErr ? ' aria-invalid="true"' : "") + (i === 0 ? " data-autofocus" : "") +
       (attrs.autocomplete ? ' autocomplete="' + attrs.autocomplete + '"' : "") +
       (attrs.inputmode ? ' inputmode="' + attrs.inputmode + '"' : "");
@@ -861,7 +928,7 @@ function renderQuestionScreen(sc) {
   let input = "";
 
   if (q.type === "textarea") {
-    input = '<textarea class="textarea textarea-lg' + errCls + '" rows="4" data-q="' + q.id + '" data-autofocus aria-label="' + esc(q.question) + '"' + aria +
+    input = '<textarea class="textarea textarea-lg' + errCls + '" rows="4" data-q="' + q.id + '" name="' + q.id + '" data-autofocus aria-label="' + esc(q.question) + '"' + aria +
       ' placeholder="Type your answer here…">' + esc(val || "") + "</textarea>";
   } else if (q.type === "single_choice") {
     input = '<div class="option-grid" role="radiogroup" aria-label="' + esc(q.question) + '">' + q.options.map((opt, i) => {
@@ -893,7 +960,7 @@ function renderQuestionScreen(sc) {
     const type = q.type === "number" ? "number" : q.type === "date" ? "date" : q.type === "url" ? "url" : "text";
     const extra = q.type === "number" ? ' inputmode="numeric" min="1"' : q.type === "date" ? ' min="' + new Date().toISOString().slice(0, 10) + '"' : q.type === "url" ? ' inputmode="url"' : "";
     const ph = q.type === "url" ? "https://" : q.type === "number" ? "e.g. 3" : q.type === "date" ? "" : "Type your answer here…";
-    input = '<input class="input input-lg' + errCls + '" type="' + type + '"' + extra + ' data-q="' + q.id + '" data-autofocus aria-label="' + esc(q.question) + '"' + aria +
+    input = '<input class="input input-lg' + errCls + '" type="' + type + '"' + extra + ' data-q="' + q.id + '" name="' + q.id + '" data-autofocus aria-label="' + esc(q.question) + '"' + aria +
       ' placeholder="' + ph + '" value="' + esc(val || "") + '" />';
   }
 
