@@ -120,8 +120,146 @@ const DETAILS_QUESTIONS = [
   { id: "deadline_reason", section: "Timeline", question: "Why is this deadline important?", type: "textarea", required: false, showIf: { id: "has_deadline", in: ["Yes"] } },
 ];
 
+/* ======================================================================= */
+/*  PRICING                                                               */
+/* ======================================================================= */
+
+const CURRENCY = "KSh ";
+
+const PRICING = {
+  brand: {
+    field: "has_brand",
+    mode: "max",
+    fallback: [30000, 150000],
+    ranges: { "Yes": [50000, 250000], "Partially": [30000, 150000], "No": [20000, 100000] },
+  },
+  logo: {
+    field: "logo_style",
+    mode: "max",
+    fallback: [15000, 80000],
+    ranges: {
+      Minimal: [15000, 60000], Modern: [20000, 80000], Classic: [20000, 90000],
+      Playful: [15000, 70000], Luxury: [50000, 250000], Bold: [25000, 100000],
+      "Hand-drawn": [30000, 150000], "Not sure": [15000, 80000],
+    },
+  },
+  graphic: {
+    field: "design_type",
+    mode: "sum",
+    fallback: [5000, 30000],
+    ranges: {
+      Poster: [5000, 25000], Flyer: [5000, 25000], Brochure: [15000, 80000],
+      "Business card": [5000, 20000], Advertisement: [5000, 30000],
+      Presentation: [10000, 50000], Packaging: [30000, 200000],
+      Infographic: [10000, 60000], "Social media graphic": [3000, 15000],
+      Other: [5000, 30000],
+    },
+  },
+  webdesign: {
+    field: "website_purpose",
+    mode: "max",
+    fallback: [50000, 250000],
+    ranges: {
+      "Business website": [50000, 250000], Portfolio: [40000, 180000],
+      "E-commerce": [150000, 800000], Booking: [80000, 400000],
+      "Lead generation": [60000, 300000], Blog: [50000, 220000],
+      "Online service": [100000, 600000], Community: [150000, 900000],
+      Other: [50000, 300000],
+    },
+  },
+  webdev: {
+    field: "website_purpose",
+    mode: "max",
+    fallback: [80000, 400000],
+    ranges: {
+      "Business website": [80000, 400000], Portfolio: [60000, 300000],
+      "E-commerce": [250000, 1200000], Booking: [150000, 700000],
+      "Lead generation": [100000, 500000], Blog: [80000, 350000],
+      "Online service": [200000, 1000000], Community: [300000, 1500000],
+      Other: [80000, 500000],
+    },
+  },
+  webfull: {
+    field: "website_purpose",
+    mode: "max",
+    fallback: [120000, 600000],
+    ranges: {
+      "Business website": [120000, 600000], Portfolio: [90000, 450000],
+      "E-commerce": [300000, 1500000], Booking: [180000, 800000],
+      "Lead generation": [130000, 650000], Blog: [100000, 400000],
+      "Online service": [250000, 1200000], Community: [350000, 1800000],
+      Other: [120000, 700000],
+    },
+  },
+  social: {
+    field: "post_frequency",
+    mode: "max",
+    fallback: [15000, 80000],
+    ranges: {
+      Daily: [80000, 250000], "3–5 times a week": [40000, 150000],
+      Weekly: [15000, 60000], Biweekly: [10000, 40000],
+      Monthly: [8000, 30000], "Not sure yet": [15000, 80000],
+    },
+  },
+  other: {
+    field: "other_description",
+    mode: "max",
+    fallback: [10000, 100000],
+    ranges: {},
+  },
+};
+
+const money = (n) => CURRENCY + n.toLocaleString("en-US");
+const nice = (n) => {
+  const step = n < 1000 ? 50 : n < 5000 ? 500 : n < 20000 ? 1000 : n < 100000 ? 5000 : 10000;
+  return Math.max(step, Math.round(n / step) * step);
+};
+
+function projectRange() {
+  let lo = 0;
+  let hi = 0;
+  const labels = [];
+
+  state.selectedServices.forEach((serviceId) => {
+    const pricing = PRICING[serviceId];
+    if (!pricing) return;
+    const value = state.answers[pricing.field];
+    const keys = [].concat(value || []).filter((key) => pricing.ranges[key]);
+    const ranges = keys.length ? keys.map((key) => pricing.ranges[key]) : [pricing.fallback];
+    const range = pricing.mode === "sum"
+      ? ranges.reduce((sum, item) => [sum[0] + item[0], sum[1] + item[1]], [0, 0])
+      : ranges.reduce((mostExpensive, item) => item[1] > mostExpensive[1] ? item : mostExpensive);
+    lo += range[0];
+    hi += range[1];
+    labels.push(SERVICE_CARDS.find((card) => card.id === serviceId)?.name || serviceId);
+  });
+
+  return { lo, hi, labels };
+}
+
+function budgetOptions() {
+  const { lo: lowRaw, hi: highRaw } = projectRange();
+  if (!highRaw) {
+    return [`Under ${money(nice(10000))}`, `${money(nice(10000))} – ${money(nice(50000))}`, `${money(nice(50000))}+`, "I'm not sure yet"];
+  }
+
+  const lo = nice(lowRaw);
+  const hi = nice(highRaw);
+  const middle1 = nice(lo + (hi - lo) / 3);
+  const middle2 = nice(lo + 2 * (hi - lo) / 3);
+  const middle = lo < middle1 && middle1 < middle2 && middle2 < hi
+    ? [`${money(lo)} – ${money(middle1)}`, `${money(middle1)} – ${money(middle2)}`, `${money(middle2)} – ${money(hi)}`]
+    : [`${money(lo)} – ${money(hi)}`];
+
+  return [`Under ${money(lo)}`, ...middle, `${money(hi)}+`, "I'm not sure yet"];
+}
+
+function resolvedQuestionOptions(question) {
+  return question.optionsFn ? question.optionsFn(state) : question.options;
+}
+
 const BUDGET_QUESTIONS = [
-  { id: "budget", section: "Budget", question: "What is your estimated budget?", description: "A range is fine — this just helps us scope the right solution.", type: "single_choice", required: true, options: ["Under KSh 10,000","KSh 10,000 – 25,000","KSh 25,000 – 50,000","KSh 50,000 – 100,000","KSh 100,000+","I'm not sure yet"] },
+  { id: "budget", section: "Budget", question: "What is your estimated budget?", description: "A range is fine — this just helps us scope the right solution.", type: "single_choice", required: true, optionsFn: budgetOptions },
 ];
 
 const CLIENT_FIELDS = [
@@ -477,6 +615,8 @@ function validateScreen(sc) {
       errs[q.id] = q.type === "multi_choice" ? "Pick at least one to continue."
         : q.type === "single_choice" ? "Choose an option to continue."
         : "This one's required.";
+    } else if (!isEmpty(v) && q.optionsFn && !resolvedQuestionOptions(q).includes(v)) {
+      errs[q.id] = "Choose an option from the updated range.";
     } else if (q.type === "number" && !isEmpty(v) && !(Number(v) > 0)) {
       errs[q.id] = "Enter a number greater than 0.";
     }
@@ -922,6 +1062,7 @@ function renderQuestionScreen(sc) {
   }
 
   const val = state.answers[q.id];
+  const options = resolvedQuestionOptions(q);
   const hasErr = !!state.errors[q.id];
   const errCls = hasErr ? " input-err" : "";
   const aria = hasErr ? ' aria-invalid="true"' : "";
@@ -931,7 +1072,7 @@ function renderQuestionScreen(sc) {
     input = '<textarea class="textarea textarea-lg' + errCls + '" rows="4" data-q="' + q.id + '" name="' + q.id + '" data-autofocus aria-label="' + esc(q.question) + '"' + aria +
       ' placeholder="Type your answer here…">' + esc(val || "") + "</textarea>";
   } else if (q.type === "single_choice") {
-    input = '<div class="option-grid" role="radiogroup" aria-label="' + esc(q.question) + '">' + q.options.map((opt, i) => {
+    input = '<div class="option-grid" role="radiogroup" aria-label="' + esc(q.question) + '">' + options.map((opt, i) => {
       const on = val === opt;
       return '<button type="button" role="radio" aria-checked="' + on + '" class="option' + (on ? " option-active" : "") + '" data-q-single="' + q.id + '" data-val="' + esc(opt) + '">' +
         '<span class="key">' + String.fromCharCode(65 + i) + "</span>" + '<span class="option-label">' + esc(opt) + "</span>" +
@@ -940,7 +1081,7 @@ function renderQuestionScreen(sc) {
     }).join("") + "</div>";
   } else if (q.type === "multi_choice") {
     const arr = val || [];
-    input = '<div class="chip-row" role="group" aria-label="' + esc(q.question) + '">' + q.options.map((opt) => {
+    input = '<div class="chip-row" role="group" aria-label="' + esc(q.question) + '">' + options.map((opt) => {
       const on = arr.includes(opt);
       return '<button type="button" aria-pressed="' + on + '" class="chip' + (on ? " chip-active" : "") + '" data-q-multi="' + q.id + '" data-val="' + esc(opt) + '">' +
         (on ? checkIcon(13, 3) : "") + esc(opt) + "</button>";
@@ -985,7 +1126,7 @@ function renderActions(sc) {
   }
   let hint = "";
   if (sc.kind === "question" && sc.q.type === "textarea") hint = "<kbd>Ctrl</kbd> + <kbd>Enter</kbd> to continue";
-  else if (sc.kind === "question" && sc.q.type === "single_choice") hint = "Press <kbd>A</kbd>–<kbd>" + String.fromCharCode(64 + sc.q.options.length) + "</kbd> to choose";
+  else if (sc.kind === "question" && sc.q.type === "single_choice") hint = "Press <kbd>A</kbd>–<kbd>" + String.fromCharCode(64 + resolvedQuestionOptions(sc.q).length) + "</kbd> to choose";
   else if (sc.kind === "client" || (sc.kind === "question" && !["multi_choice", "file"].includes(sc.q.type))) hint = "press <kbd>Enter ↵</kbd>";
   return '<div class="actions">' + back + primary + (hint ? '<span class="kbd-hint">' + hint + "</span>" : "") + "</div>";
 }
@@ -1169,7 +1310,8 @@ document.addEventListener("keydown", (e) => {
   if (sc.kind === "question" && sc.q.type === "single_choice" &&
       tag !== "INPUT" && tag !== "TEXTAREA" && !e.metaKey && !e.ctrlKey && !e.altKey && /^[a-z]$/i.test(e.key)) {
     const i = e.key.toLowerCase().charCodeAt(0) - 97;
-    if (i < sc.q.options.length) { e.preventDefault(); chooseSingle(sc.q.id, sc.q.options[i]); }
+    const options = resolvedQuestionOptions(sc.q);
+    if (i < options.length) { e.preventDefault(); chooseSingle(sc.q.id, options[i]); }
   }
 });
 
