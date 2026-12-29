@@ -426,6 +426,20 @@ input[type="number"].input-lg { -moz-appearance: textfield; }
 }
 
 /* =========================================================
+   FIX: pinned action bar on phones
+   A transformed / will-change ancestor turns position:fixed into
+   "fixed to that ancestor", which left the Back/Continue bar floating
+   mid-screen. Animations now run on the content only, never on the
+   wrapper that contains the bar.
+   ========================================================= */
+.screen { will-change: auto; }
+.enter-fwd, .enter-back, .enter-fade, .shake { animation: none; }
+.enter-fwd  .screen-inner > :not(.actions) { animation: inFwd 0.42s var(--ease) both; }
+.enter-back .screen-inner > :not(.actions) { animation: inBack 0.42s var(--ease) both; }
+.enter-fade .screen-inner > :not(.actions) { animation: inFade 0.5s ease both; }
+.shake > :not(.actions) { animation: shake 0.36s ease; }
+
+/* =========================================================
    BRAND + MODERN POLISH
    ========================================================= */
 .wordmark .mark { width: 34px; height: auto; color: #fff; flex-shrink: 0; }
@@ -433,7 +447,6 @@ input[type="number"].input-lg { -moz-appearance: textfield; }
 .welcome-mark .mark-lg { width: clamp(64px, 14vw, 92px); height: auto; filter: drop-shadow(0 0 28px var(--accent-glow)); }
 .eyebrow span:first-child { display: inline-flex; align-items: center; gap: 10px; }
 .eyebrow span:first-child::before { content: ''; width: 18px; height: 1px; background: var(--cyan); }
-.option, .chip, .service-card, .input, .textarea { backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
 .service-card-active { background: linear-gradient(160deg, rgba(37, 99, 255, 0.22), var(--surface-raised)); box-shadow: 0 10px 30px -14px var(--accent-glow); }
 .service-icon { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 10px; background: var(--surface-raised); margin-bottom: 12px; }
 .service-check-active { background: var(--cyan); border-color: var(--cyan); color: #05070B; }
@@ -493,7 +506,7 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; }
   .option { padding: 14px; }
   .chip { padding: 10px 16px; }
   .dropzone { padding: 32px 16px; }
-  .stage { padding-left: max(18px, env(safe-area-inset-left, 0px)); padding-right: max(18px, env(safe-area-inset-right, 0px)); }
+  .stage { padding-left: max(18px, env(safe-area-inset-left, 0px)); padding-right: max(18px, env(safe-area-inset-right, 0px));  padding-bottom: calc(150px + env(safe-area-inset-bottom, 0px)); }
   .actions { padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
 }
 
