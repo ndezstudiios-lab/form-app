@@ -258,8 +258,21 @@ function resolvedQuestionOptions(question) {
   return question.optionsFn ? question.optionsFn(state) : question.options;
 }
 
+function budgetHint() {
+  const { labels } = projectRange();
+  if (!labels.length) return "A range is fine — this just helps us scope the right solution.";
+  const monthly = state.selectedServices.includes("social");
+  return "These ranges are tailored to: " + labels.join(" + ") + "." + (monthly ? " Social media work is usually budgeted per month." : "");
+}
+
+// A saved budget that no longer fits the chosen services/project type is cleared.
+function pruneBudget() {
+  const b = state.answers.budget;
+  if (!isEmpty(b) && !budgetOptions().includes(b)) delete state.answers.budget;
+}
+
 const BUDGET_QUESTIONS = [
-  { id: "budget", section: "Budget", question: "What is your estimated budget?", description: "A range is fine — this just helps us scope the right solution.", type: "single_choice", required: true, optionsFn: budgetOptions },
+  { id: "budget", section: "Budget", question: "What is your estimated budget?", description: "A range is fine — this just helps us scope the right solution.", descriptionFn: budgetHint, type: "single_choice", required: true, optionsFn: budgetOptions },
 ];
 
 const CLIENT_FIELDS = [
@@ -692,6 +705,7 @@ function toggleService(id) {
   if (idx >= 0) state.selectedServices.splice(idx, 1);
   else state.selectedServices.push(id);
   delete state.errors._services;
+  pruneBudget();
   scheduleSave();
   state.animDir = null;
   render();
@@ -700,6 +714,7 @@ function toggleService(id) {
 function setAnswer(id, val) {
   state.answers[id] = val;
   delete state.errors[id];
+  if (id !== "budget") pruneBudget();
   scheduleSave();
   state.animDir = null;
   render();
@@ -999,7 +1014,7 @@ function renderScreen(sc, screens, idx) {
 
 function renderWelcome() {
   return '<div class="welcome">' +
-    '<div class="welcome-mark">' + sparkleIcon() + "</div>" +
+    '<div class="welcome-mark">' + brandMark("mark mark-lg") + "</div>" +
     '<h1 class="hero-title" id="stepTitle" tabindex="-1">Let\'s shape your project.</h1>' +
     '<p class="hero-sub">A few quick questions, one at a time. We\'ll only ask what\'s relevant to what you need.</p>' +
     '<ul class="welcome-points">' +
@@ -1106,7 +1121,7 @@ function renderQuestionScreen(sc) {
   }
 
   return '<h1 class="q-title" id="stepTitle" tabindex="-1">' + esc(q.question) + (q.required ? '<span class="req">*</span>' : "") + "</h1>" +
-    (q.description ? '<p class="q-desc">' + esc(q.description) + "</p>" : "") +
+    ((q.descriptionFn ? q.descriptionFn() : q.description) ? '<p class="q-desc">' + esc(q.descriptionFn ? q.descriptionFn() : q.description) + "</p>" : "") +
     '<div class="answer">' + input + fieldError(q.id) + "</div>";
 }
 
@@ -1316,10 +1331,48 @@ document.addEventListener("keydown", (e) => {
 });
 
 /* ======================================================================= */
+/*  BRAND  (logo, fonts, favicon — no HTML changes needed)                 */
+/* ======================================================================= */
+
+const BRAND_MARK_PATHS = '<path transform="translate(-476.853 -2500.752)" d="M480.821,2505.876L505.827,2528.583L553.713,2576.469L577.625,2601.09L543.972,2601.09L505.118,2562.236L505.118,2601.09L480.821,2601.09L480.821,2505.876Z"/><path transform="translate(-476.853 -2500.752)" d="M625.834,2511.678C632.722,2515.822 638.486,2521.647 642.556,2528.583C646.679,2535.611 649.065,2543.779 649.12,2552.495L649.121,2552.804C649.121,2561.7 646.693,2570.034 642.465,2577.178C638.4,2584.047 632.671,2589.816 625.834,2593.93C618.827,2598.145 610.656,2600.621 601.922,2600.757C601.669,2600.761 601.416,2600.763 601.162,2600.763L601.066,2600.763L577.625,2577.178L602.184,2577.178C613.67,2577.178 623.305,2569.191 625.834,2558.473C626.257,2556.677 626.481,2554.805 626.481,2552.881C626.481,2552.752 626.48,2552.623 626.478,2552.495C626.451,2550.706 626.229,2548.964 625.834,2547.289C623.305,2536.571 613.67,2528.583 602.184,2528.583L528.887,2528.583L505.254,2504.72L601.922,2504.851C610.656,2504.987 618.827,2507.462 625.834,2511.678Z"/><path transform="translate(-140.252 -2789.443)" d="M204.942,2829.93L230.558,2829.93L230.558,2855.546L204.942,2829.93Z"/>';
+
+function brandMark(cls) {
+  return '<svg class="' + cls + '" viewBox="0 0 177 105" fill="currentColor" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" aria-hidden="true">' + BRAND_MARK_PATHS + "</svg>";
+}
+
+function mountBrand() {
+  // Brand fonts: Instrument Serif (headlines), Space Grotesk (UI headings), Inter (body)
+  if (!document.querySelector("link[data-ndez-fonts]")) {
+    const l = document.createElement("link");
+    l.rel = "stylesheet"; l.dataset.ndezFonts = "1";
+    l.href = "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Instrument+Serif:ital@0;1&family=Space+Grotesk:wght@500;600;700&display=swap";
+    document.head.appendChild(l);
+  }
+  // Favicon (only if the page has none)
+  if (!document.querySelector('link[rel~="icon"]')) {
+    const f = document.createElement("link");
+    f.rel = "icon"; f.type = "image/svg+xml";
+    f.href = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 177 105" fill="#fff" stroke="#fff" stroke-width="1.9" stroke-linejoin="round">' + BRAND_MARK_PATHS + "</svg>");
+    document.head.appendChild(f);
+  }
+  const theme = document.querySelector('meta[name="theme-color"]');
+  if (theme) theme.setAttribute("content", "#05070B");
+  // Logo in the header wordmark (replaces the dot)
+  const wm = document.querySelector(".wordmark");
+  if (wm && !wm.querySelector(".mark")) {
+    const holder = document.createElement("span");
+    holder.innerHTML = brandMark("mark");
+    const dot = wm.querySelector(".wordmark-dot");
+    if (dot) dot.replaceWith(holder.firstChild); else wm.prepend(holder.firstChild);
+  }
+}
+
+/* ======================================================================= */
 /*  BOOT                                                                   */
 /* ======================================================================= */
 
 (function boot() {
+  mountBrand();
   const draft = storage.get(DRAFT_KEY);
   if (draft && (draft.projectId || (draft.value && draft.value.projectId))) {
     state.draftPreview = draft.value || draft;
